@@ -1,0 +1,28 @@
+# === Valores locales y secretos (NO subir) ===
+setup/portal.env
+www/lib/config.local.php
+
+# === Estado editable por el panel (modo, destinos, hosts) ===
+www/data/
+
+# === Artefactos de ejecucion ===
+run/
+run/*.pid
+run/*.log
+*.log
+*.pid
+
+# === Temporales / copias / editados ===
+*.tmp
+*.bak
+*.new
+
+# === Configs generadas al vuelo ===
+setup/hostapd.conf
+setup/dnsmasq.conf
+
+# === Sistema / editores ===
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,244 @@
+#!/usr/bin/env bash
+# ============================================================================
+#  PortalCautivo - Controlador unico
+#  Uso:  sudo ./portal {start|stop|restart|status|logs|cleanup|ssid <nombre>}
+#  Identifica los procesos del proyecto por su cmdline (ruta run/), nunca por
+#  nombre. No toca Docker, NetworkManager ni servicios ajenos.
+# ============================================================================
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SETUP="$ROOT/setup"
+RUN="$ROOT/run"
+ENVF="$SETUP/portal.env"; [[ -f "$ENVF" ]] || ENVF="$SETUP/portal.env.example"
+# shellcheck source=/dev/null
+source "$ENVF"
+# shellcheck source=/dev/null
+source "$SETUP/lib-conf.sh"
+mkdir -p "$RUN"
+ADMIN_PATH="${ADMIN_PATH:-admin}"
+# Autorreparar el bit de ejecucion de los scripts (al clonar/editar se puede perder).
+chmod +x "$SETUP"/*.sh "$ROOT"/bin/*.sh 2>/dev/null || true
+
+# --- cadenas que identifican INEQUIVOCAMENTE a nuestros procesos ---
+# Se usa el fragmento relativo "run/<x>.conf": coincide tanto con la ruta
+# normalizada (.../run/x.conf) como con la antigua (.../setup/../run/x.conf).
+NEEDLE_HOSTAPD="run/hostapd.conf"
+NEEDLE_DNSMASQ="run/dnsmasq.conf"
+NEEDLE_PHP="php -S $AP_IP:$PORTAL_PORT"
+
+C_OK=$'\e[32m'; C_NO=$'\e[31m'; C_WARN=$'\e[33m'; C_DIM=$'\e[2m'; C_0=$'\e[0m'
+log()  { echo "[portal] $*"; }
+ok()   { echo "  ${C_OK}OK${C_0}  $*"; }
+bad()  { echo "  ${C_NO}--${C_0}  $*"; }
+
+need_root() { [[ $EUID -eq 0 ]] || { echo "Ejecuta como root:  sudo ./portal $*"; exit 1; }; }
+
+# pids cuyo cmdline contiene la cadena dada (doble verificacion en /proc)
+pids_of() {
+    local needle="$1" pid
+    for pid in $(pgrep -f -- "$needle" 2>/dev/null); do
+        [[ -r "/proc/$pid/cmdline" ]] || continue
+        tr '\0' ' ' < "/proc/$pid/cmdline" | grep -qF -- "$needle" && echo "$pid"
+    done
+}
+is_up()  { [[ -n "$(pids_of "$1")" ]]; }
+
+# mata (TERM, luego KILL) solo procesos verificados como nuestros
+kill_owned() {
+    local needle="$1" name="$2" pid any=0
+    for pid in $(pids_of "$needle"); do kill -TERM "$pid" 2>/dev/null && any=1; done
+    (( any )) || return 0
+    for _ in 1 2 3 4 5 6; do [[ -z "$(pids_of "$needle")" ]] && break; sleep 0.3; done
+    for pid in $(pids_of "$needle"); do kill -KILL "$pid" 2>/dev/null; done
+    log "$name detenido"
+}
+
+# ----------------------------------------------------------------------------
+validate_config() {
+    local err=0
+    for v in LAN_IF WAN_IF SSID CHANNEL AP_IP SUBNET DHCP_START DHCP_END PORTAL_PORT PORTAL_USER; do
+        [[ -n "${!v:-}" ]] || { bad "falta variable $v en portal.env"; err=1; }
+    done
+    validate_ssid "$SSID" || err=1
+    id "$PORTAL_USER" >/dev/null 2>&1 || { bad "el usuario $PORTAL_USER no existe"; err=1; }
+    return $err
+}
+
+check_deps() {
+    local miss=() b
+    for b in hostapd dnsmasq iptables ipset iw tc php; do command -v "$b" >/dev/null || miss+=("$b"); done
+    (( ${#miss[@]} == 0 )) || { bad "faltan dependencias: ${miss[*]}"; return 1; }
+    return 0
+}
+
+check_iface() {
+    ip link show "$LAN_IF" >/dev/null 2>&1 || { bad "la interfaz $LAN_IF no existe"; return 1; }
+    return 0
+}
+
+portal_mode() { php "$ROOT/www/lib/mode-cli.php" 2>/dev/null | tr -d '[:space:]'; }
+
+ensure_data() {
+    local d="$ROOT/www/data"
+    mkdir -p "$d"
+    chown "$PORTAL_USER":"$PORTAL_USER" "$d" 2>/dev/null || true
+    chmod 0700 "$d" 2>/dev/null || true
+}
+
+start_php() {
+    if is_up "$NEEDLE_PHP"; then log "portal PHP ya estaba activo"; return 0; fi
+    chown "$PORTAL_USER":"$PORTAL_USER" "$RUN" 2>/dev/null || true
+    chmod 0775 "$RUN" 2>/dev/null || true
+    sudo -u "$PORTAL_USER" bash -c \
+      "cd '$ROOT/www' && nohup php -S '$AP_IP:$PORTAL_PORT' router.php >'$RUN/portal.log' 2>&1 & echo \$! >'$RUN/portal.pid'"
+    sleep 1
+}
+
+check_portal() {
+    local code
+    code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 4 "http://$AP_IP:$PORTAL_PORT/" 2>/dev/null)"
+    [[ "$code" == "200" || "$code" == "302" ]]
+}
+
+# ----------------------------------------------------------------------------
+cmd_start() {
+    need_root start
+    log "Validando configuracion..."; validate_config || { echo "Configuracion invalida."; exit 2; }
+    log "Comprobando dependencias e interfaz..."; check_deps || exit 2; check_iface || exit 2
+    if is_up "$NEEDLE_HOSTAPD" && is_up "$NEEDLE_PHP"; then log "Ya estaba en marcha. Usa 'status'."; return 0; fi
+
+    ensure_data
+    log "Preparando AP + hostapd + dnsmasq..."
+    if ! "$SETUP/start-ap.sh"; then
+        bad "fallo al iniciar el AP; revirtiendo"; cmd_stop >/dev/null 2>&1; exit 1
+    fi
+    local MODE; MODE="$(portal_mode)"; [[ -n "$MODE" ]] || MODE="autorizacion"
+    if [[ "$MODE" == "redireccion" ]]; then
+        log "Modo B (solo redireccion): jardin vallado..."
+        "$SETUP/firewall-redirect.sh" || { bad "fallo firewall; revirtiendo"; cmd_stop >/dev/null 2>&1; exit 1; }
+    else
+        log "Modo A (autorizacion): muro + limitador de velocidad..."
+        "$SETUP/firewall-up.sh" || { bad "fallo firewall; revirtiendo"; cmd_stop >/dev/null 2>&1; exit 1; }
+    fi
+    log "Iniciando portal PHP..."; start_php
+    if check_portal; then ok "Portal disponible en http://$AP_IP:$PORTAL_PORT"; else bad "el portal PHP no responde"; fi
+    log "Listo. SSID '$SSID'."
+    echo
+    echo "   ${C_OK}Portal:${C_0} http://$AP_IP:$PORTAL_PORT/"
+    echo "   ${C_OK}Panel admin:${C_0} http://$AP_IP:$PORTAL_PORT/$ADMIN_PATH/   ${C_DIM}(ruta privada; no la publiques)${C_0}"
+    echo "   ${C_OK}Usuario admin:${C_0} ${ADMIN_USER:-admin}   ${C_DIM}(contrasena: la que definiste; en disco solo queda el hash)${C_0}"
+}
+
+# Configuracion rapida (solo SSID + contrasena) + arranque, todo en un paso.
+cmd_setup() {
+    need_root setup
+    "$SETUP/configure.sh" --quick || { echo "Configuracion cancelada."; exit $?; }
+    # recargar valores recien escritos
+    # shellcheck source=/dev/null
+    source "$ENVF"; ADMIN_PATH="${ADMIN_PATH:-admin}"
+    NEEDLE_PHP="php -S $AP_IP:$PORTAL_PORT"
+    echo; cmd_start
+}
+
+cmd_stop() {
+    need_root stop
+    log "Deteniendo portal PHP..."; kill_owned "$NEEDLE_PHP" "portal PHP"; rm -f "$RUN/portal.pid"
+    log "Retirando firewall + tc + ipset..."; "$SETUP/firewall-down.sh" || true
+    log "Deteniendo hostapd/dnsmasq del proyecto..."; "$SETUP/stop-ap.sh" || true
+    # verificacion final
+    local rest=""
+    for n in "$NEEDLE_HOSTAPD" "$NEEDLE_DNSMASQ" "$NEEDLE_PHP"; do is_up "$n" && rest+=" $n"; done
+    if [[ -n "$rest" ]]; then bad "quedan procesos:$rest"; else ok "Sin procesos del proyecto activos."; fi
+}
+
+cmd_restart() {
+    need_root restart
+    cmd_stop
+    sleep 1
+    cmd_start
+}
+
+cmd_status() {
+    need_root status
+    echo "== PortalCautivo: estado =="
+    echo "       modo: $(portal_mode)"
+    is_up "$NEEDLE_HOSTAPD" && ok "hostapd ACTIVO (pid $(pids_of "$NEEDLE_HOSTAPD" | tr '\n' ' '))" || bad "hostapd parado"
+    local st; st="$(hostapd_cli -i "$LAN_IF" status 2>/dev/null | grep -E '^state=' | cut -d= -f2)"
+    [[ -n "$st" ]] && echo "       AP: state=$st ssid='$SSID' canal=$CHANNEL"
+    ip -br addr show "$LAN_IF" 2>/dev/null | sed 's/^/       iface: /'
+    is_up "$NEEDLE_DNSMASQ" && ok "dnsmasq ACTIVO (pid $(pids_of "$NEEDLE_DNSMASQ" | tr '\n' ' '))" || bad "dnsmasq parado"
+    is_up "$NEEDLE_PHP" && ok "portal PHP ACTIVO (pid $(pids_of "$NEEDLE_PHP" | tr '\n' ' '))" || bad "portal PHP parado"
+    check_portal && echo "       portal web: responde en http://$AP_IP:$PORTAL_PORT" || echo "       portal web: sin respuesta"
+    echo "       panel admin: http://$AP_IP:$PORTAL_PORT/$ADMIN_PATH/  (usuario: ${ADMIN_USER:-admin})"
+    local fw; fw="$(iptables-save 2>/dev/null | grep -c portalcautivo)"
+    [[ "${fw:-0}" -gt 0 ]] && ok "firewall: $fw reglas propias" || bad "firewall: sin reglas propias"
+    tc qdisc show dev "$LAN_IF" 2>/dev/null | grep -q 'htb' && ok "control de velocidad (tc) activo" || bad "tc: sin qdisc propia"
+    echo "   Clientes autorizados:"
+    ipset list portal_auth 2>/dev/null | awk '/^[0-9]+\./{print "     "$1" -> "$3"s"}' || echo "     (sin lista)"
+}
+
+cmd_logs() {
+    need_root logs
+    local n="${1:-25}"
+    for f in hostapd dnsmasq portal; do
+        echo "===== run/$f.log (ultimas $n) ====="
+        [[ -f "$RUN/$f.log" ]] && tail -n "$n" "$RUN/$f.log" || echo "(sin log)"
+        echo
+    done
+}
+
+cmd_cleanup() {
+    need_root cleanup
+    log "Limpieza de estados incompletos (solo recursos propios)..."
+    kill_owned "$NEEDLE_PHP" "portal PHP"
+    kill_owned "$NEEDLE_DNSMASQ" dnsmasq
+    kill_owned "$NEEDLE_HOSTAPD" hostapd
+    "$SETUP/firewall-down.sh" || true
+    rm -f "$RUN"/*.pid 2>/dev/null || true
+    ip addr flush dev "$LAN_IF" 2>/dev/null || true
+    ok "Limpieza completada."
+}
+
+restart_hostapd_only() {
+    # shellcheck source=/dev/null
+    source "$ENVF"                       # recargar SSID (y demas) tras un cambio
+    gen_hostapd_conf "$RUN/hostapd.conf"
+    kill_owned "$NEEDLE_HOSTAPD" hostapd
+    rm -f "$RUN/hostapd.log"
+    hostapd -B -P "$RUN/hostapd.pid" -f "$RUN/hostapd.log" "$RUN/hostapd.conf"
+    sleep 2
+    kill -0 "$(cat "$RUN/hostapd.pid" 2>/dev/null)" 2>/dev/null
+}
+
+cmd_ssid() {
+    need_root "ssid <nombre>"
+    local new="${1:?uso: sudo ./portal ssid <nombre>}"
+    validate_ssid "$new" || exit 2
+    [[ -f "$SETUP/portal.env" ]] || cp "$SETUP/portal.env.example" "$SETUP/portal.env"
+    local f="$SETUP/portal.env" old="$SSID"
+    cp -a "$f" "$f.bak"                                   # 1. copia de seguridad
+    NEW="$new" awk '                                      # 2. guardar (sin inyeccion: via ENVIRON)
+        /^SSID=/{print "SSID=\"" ENVIRON["NEW"] "\""; done=1; next} {print}
+        END{if(!done) print "SSID=\"" ENVIRON["NEW"] "\""}' "$f" >"$f.tmp" && mv "$f.tmp" "$f"
+    log "SSID '$old' -> '$new'. Reiniciando solo hostapd..."
+    if restart_hostapd_only; then                        # 3-5. reiniciar hostapd y verificar
+        ok "SSID aplicado: '$new'"; rm -f "$f.bak"
+    else                                                  # 6. restaurar si falla
+        bad "hostapd no arranco con el nuevo SSID; restaurando '$old'"
+        mv "$f.bak" "$f"; restart_hostapd_only && log "SSID anterior restaurado." || bad "fallo al restaurar"
+        exit 1
+    fi
+}
+
+case "${1:-}" in
+    setup)   cmd_setup ;;
+    start)   cmd_start ;;
+    stop)    cmd_stop ;;
+    restart) cmd_restart ;;
+    status)  cmd_status ;;
+    logs)    shift; cmd_logs "${1:-25}" ;;
+    cleanup) cmd_cleanup ;;
+    ssid)    shift; cmd_ssid "${1:-}" ;;
+    *) echo "uso: sudo ./portal {setup|start|stop|restart|status|logs|cleanup|ssid <nombre>}"; echo "     setup = configuracion rapida (solo pide SSID y contrasena) + arranque"; exit 1 ;;
+esac
